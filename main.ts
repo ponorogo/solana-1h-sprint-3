@@ -1,324 +1,423 @@
-// Slow Tide III — a cash-disciplined hourly-bars bot for a 72-hour forward window.
+// Slow Tide III, rewritten as a tide table rather than a signal machine.
 //
-// Fees are the enemy: every round trip pays ~30bps (10bps fee + 5bps slippage
-// each way, plus impact), so this bot trades rarely and only on slow signals.
+// The scored window is only 72 hourly bars, and every round trip pays the
+// fee, the modelled slippage and pool impact on both legs. That arithmetic
+// decides the whole design: trade seldom, size from evidence, and let cash
+// be the default position whenever the tape is not clearly rising.
 //
-//   - Probe first: 4% of equity into each major (SOL, WETH) on the first bar,
-//     so a window that trends from the open is never watched from all cash,
-//     while a falling window costs only a small probe.
-//   - Decide every 6 bars, never in between (hard stops excepted). The score
-//     is volatility-adjusted slow momentum: log returns over 6/12/24 bars,
-//     each divided by realised hourly vol x sqrt(horizon), blended with an
-//     EMA(6)/EMA(18) trend term in the same vol units.
-//   - Wide hysteresis: enter above +0.30 (majors) / +0.55 (alts — bounce
-//     entries in alts/memecoins are the expensive mistake, so they must
-//     prove more; majors are the beta backbone), exit below -0.20 after a
-//     12-bar minimum hold, or immediately below -0.75. Between the bands a
-//     position is simply left alone. Re-entry cools down 12 bars. Confirmed
-//     positions top up toward target at score > +0.40 when held below 70%
-//     of target, at most once per 18 bars and at most +6% of equity per
-//     top-up, so a bear-market bounce cannot scale a probe to full size
-//     in one step; a real trend still reaches full size over the window
-//     through repeated top-ups, it just has to keep proving itself.
-//   - Cash discipline with upside participation: gross exposure is capped
-//     by breadth (the share of the universe with a positive score). Weak
-//     breadth keeps most capital in cash. But strong breadth (>= 5 of 7
-//     symbols positive AND mean score >= +0.25, so a thin bear-market
-//     bounce does not qualify) is a broad rally, and the prize is beating a
-//     fully-invested buy-and-hold, so then the gross cap rises to 95%,
-//     entry bars drop to +0.15 (majors) / +0.30 (alts) and the cash
-//     reserve shrinks to 3%. Positions are sized by score and inverse
-//     volatility, capped at 25% majors (28% in strong breadth) / 15%
-//     alts; in strong breadth only, a final entry/top-up may be partially
-//     sized to fill the remaining gross room instead of being skipped.
-//   - Guardrails: a -7% hard stop per position, a drawdown brake (sell the
-//     weakest past -8% from peak equity, exit all past -12%), a profit lock
-//     (+9% with fading momentum exits), no new position in the last 6 bars
-//     of the 72-bar window, and small guardrail probes late in the window
-//     if filled trades plus open positions would miss the 8-trade minimum.
+// How a window unfolds here:
+//   1. On the first tradable bar, dip a toe in: 4% of equity into SOL and
+//      4% into WETH. If the window trends from the open we participate; if
+//      it falls, the damage is a probe, not a portfolio.
+//   2. After that, decisions happen on a six-bar cadence. Between decision
+//      bars only the emergency exits (hard stop, drawdown brake) may act,
+//      so hourly noise never churns the book.
+//   3. Each symbol gets one number: slow momentum over 6/12/24 bars plus
+//      an EMA(6)-EMA(18) trend term, both expressed in units of the
+//      symbol's own realised hourly volatility. A calm asset and a wild
+//      memecoin are therefore judged on the same scale.
+//   4. Entry and exit bars are far apart (hysteresis). Majors enter above
+//      +0.30, alts must clear +0.55 because alt bounce entries are the
+//      expensive mistake; exits wait for -0.20 after a 12-bar minimum
+//      hold, or fire at once below -0.75. Re-entry cools down 12 bars.
+//   5. Confirmed positions are topped up toward their target weight in
+//      steps of at most 6% of equity, at most once per 18 bars, and only
+//      while the score stays above +0.40. A bear-market bounce cannot
+//      scale a probe to full size in one jump; a real trend still gets
+//      there, it just has to keep proving itself.
+//   6. Gross exposure follows breadth: the share of the universe scoring
+//      positive caps how much capital may be deployed at all. Weak
+//      breadth means mostly cash. Genuinely broad strength (at least 5 of
+//      7 symbols positive with mean score at least +0.25) flips the book
+//      to rally mode: gross cap 95%, entry bars drop to +0.15/+0.30, the
+//      cash reserve shrinks from 8% to 3%, and a final entry or top-up
+//      may be partially sized to fill the remaining room instead of
+//      being skipped, because the benchmark is fully invested.
+//   7. Guardrails bound the left tail: a -7% hard stop per position, a
+//      drawdown brake that trims the weakest name past -8% from peak
+//      equity and flattens everything past -12%, a profit lock that
+//      banks +9% when momentum fades, no new position in the last six
+//      bars, and tiny late probes if the 8-trade minimum is at risk.
 //
-// Deterministic: float64 arithmetic on bar closes only; no clock, no random,
-// no environment. Orders fill at the next bar's open per the harness.
+// Everything is deterministic float64 arithmetic on bar closes: no clock,
+// no randomness, no environment reads. Orders fill at the next bar's open.
 
 import { BPS, runBars, type BarsState, type OrderInput } from './vendor/makefun-bars.ts';
 
-const MAJORS = new Set(['SOL', 'WETH', 'JITOSOL']);
-const PROBE_SYMBOLS = ['SOL', 'WETH'];
-const PROBE_BPS = 400n; // 4% of equity each
-const EVAL_EVERY = 6;
-const MAX_POSITIONS = 4;
-const MIN_HOLD_BARS = 12;
-const COOLDOWN_BARS = 12;
-const LAST_ENTRY_SEQ = 65; // no new position in the last 6 bars of 72
-const ENTER_MAJOR = 0.3;
-const ENTER_ALT = 0.55;
-const ENTER_MAJOR_STRONG = 0.15;
-const ENTER_ALT_STRONG = 0.3;
-const STRONG_BREADTH = 5 / 7; // >= 5 of 7 symbols with a positive score
-const EXIT_SCORE = -0.2;
-const PANIC_SCORE = -0.75;
-const TOPUP_SCORE = 0.4;
-const TOPUP_STEP = 0.06; // max +6% of equity per top-up
-const HARD_STOP = 0.93; // value vs cost
-const PROFIT_LOCK = 1.09;
-const BUY_SLIPPAGE_BPS = 200;
-const SELL_SLIPPAGE_BPS = 300;
+// ------------------------------------------------------------------ tuning
 
-interface Series {
-  closes: number[]; // log-price, for return maths
-  emaFast: number;
-  emaSlow: number;
-  seeded: boolean;
+const CFG = {
+  // Universe roles. JITOSOL counts as a major for sizing and entry bars,
+  // but only SOL and WETH get opening probes.
+  majors: new Set(['SOL', 'WETH', 'JITOSOL']),
+  probeNames: ['SOL', 'WETH'],
+  probeBps: 400n, // 4% of equity per probe
+
+  decisionEvery: 6, // bars between strategy decisions
+  maxOpen: 4, // simultaneous positions
+  minHold: 12, // bars before a soft exit is allowed
+  cooldown: 12, // bars before a sold name may be bought again
+  lastEntrySeq: 65, // nothing new in the final six bars of 72
+
+  enterMajor: 0.3,
+  enterAlt: 0.55,
+  enterMajorRally: 0.15,
+  enterAltRally: 0.3,
+  rallyBreadth: 5 / 7, // at least five of seven symbols positive
+  rallyMean: 0.25, // ... and the average score must confirm it
+
+  exitScore: -0.2,
+  panicScore: -0.75,
+
+  topupScore: 0.4,
+  topupStep: 0.06, // at most +6% of equity per top-up
+  topupGap: 18, // bars between top-ups of one name
+  topupFloor: 0.04, // smaller than this is not worth the fees
+
+  hardStopRatio: 0.93, // position value vs cost
+  profitLockRatio: 1.09,
+  brakeTrimDrawdown: 0.08,
+  brakeFlatDrawdown: 0.12,
+
+  buySlippageBps: 200,
+  sellSlippageBps: 300,
+} as const;
+
+// ------------------------------------------------------- per-symbol memory
+
+interface Tape {
+  logCloses: number[]; // log price history, warm-up bars included
+  emaQuick: number; // EMA(6) of log price
+  emaSlow: number; // EMA(18) of log price
+  started: boolean;
 }
 
-const series = new Map<string, Series>();
-const entrySeq = new Map<string, number>();
-const lastTopupSeq = new Map<string, number>();
-const cooldownUntil = new Map<string, number>();
-let filledTrades = 0;
-let peakEquity = 0;
-let lastBrakeSeq = -100;
-let haltUntil = -1;
-let probed = false;
+const tapes = new Map<string, Tape>();
+const openedAt = new Map<string, number>(); // seq a position was opened
+const toppedUpAt = new Map<string, number>(); // seq of the last top-up
+const coolingUntil = new Map<string, number>(); // seq re-entry is allowed
 
-function pushClose(symbol: string, close: bigint): void {
-  let s = series.get(symbol);
-  if (s === undefined) {
-    s = { closes: [], emaFast: 0, emaSlow: 0, seeded: false };
-    series.set(symbol, s);
+let filledCount = 0;
+let peakEquitySeen = 0;
+let lastTrimSeq = -100;
+let haltedUntil = -1;
+let probesPlaced = false;
+
+function recordClose(symbol: string, closeUnits: bigint): void {
+  let tape = tapes.get(symbol);
+  if (tape === undefined) {
+    tape = { logCloses: [], emaQuick: 0, emaSlow: 0, started: false };
+    tapes.set(symbol, tape);
   }
-  const logPrice = Math.log(Number(close));
-  s.closes.push(logPrice);
-  if (!s.seeded) {
-    s.emaFast = logPrice;
-    s.emaSlow = logPrice;
-    s.seeded = true;
-  } else {
-    s.emaFast += (2 / 7) * (logPrice - s.emaFast);
-    s.emaSlow += (2 / 19) * (logPrice - s.emaSlow);
+  const logPrice = Math.log(Number(closeUnits));
+  tape.logCloses.push(logPrice);
+  if (!tape.started) {
+    tape.emaQuick = logPrice;
+    tape.emaSlow = logPrice;
+    tape.started = true;
+    return;
   }
+  tape.emaQuick += (2 / 7) * (logPrice - tape.emaQuick);
+  tape.emaSlow += (2 / 19) * (logPrice - tape.emaSlow);
 }
 
-/** Realised hourly volatility from the last up-to-24 log returns, floored. */
-function vol(s: Series): number {
-  const n = s.closes.length;
-  const from = Math.max(1, n - 24);
-  if (n - from < 3) return 0.006;
-  let mean = 0;
-  const rets: number[] = [];
-  for (let i = from; i < n; i++) {
-    const r = s.closes[i]! - s.closes[i - 1]!;
-    rets.push(r);
-    mean += r;
+/**
+ * Realised hourly volatility: the standard deviation of the most recent
+ * log returns (up to 24 of them), floored so a dead-quiet tape cannot
+ * inflate scores. Too little history falls back to a typical 0.6%.
+ */
+function hourlyVol(tape: Tape): number {
+  const history = tape.logCloses;
+  const firstReturn = Math.max(1, history.length - 24);
+  if (history.length - firstReturn < 3) return 0.006;
+
+  const returns: number[] = [];
+  let sum = 0;
+  for (let i = firstReturn; i < history.length; i++) {
+    const step = history[i]! - history[i - 1]!;
+    returns.push(step);
+    sum += step;
   }
-  mean /= rets.length;
-  let varSum = 0;
-  for (const r of rets) varSum += (r - mean) * (r - mean);
-  return Math.max(0.0025, Math.sqrt(varSum / rets.length));
+  const mean = sum / returns.length;
+  let squared = 0;
+  for (const step of returns) squared += (step - mean) ** 2;
+  return Math.max(0.0025, Math.sqrt(squared / returns.length));
 }
 
-/** Volatility-adjusted slow-momentum score, in hourly-vol units. */
-function score(symbol: string): number | null {
-  const s = series.get(symbol);
-  if (s === undefined || s.closes.length < 7) return null;
-  const v = vol(s);
-  const last = s.closes[s.closes.length - 1]!;
-  let weighted = 0;
-  let weights = 0;
-  const horizons: [number, number][] = [
+/**
+ * The one number every decision reads. Momentum blends the 6, 12 and 24
+ * bar log returns (weights 0.25/0.35/0.40 over whichever horizons the
+ * history supports), each divided by vol times sqrt(horizon) so the
+ * result reads as "how many hourly sigmas of drift". The EMA gap, in the
+ * same units, contributes the remaining quarter. Null until seven closes
+ * exist, because a 6-bar return is the shortest ingredient.
+ */
+function momentumScore(symbol: string): number | null {
+  const tape = tapes.get(symbol);
+  if (tape === undefined || tape.logCloses.length < 7) return null;
+
+  const vol = hourlyVol(tape);
+  const closes = tape.logCloses;
+  const latest = closes[closes.length - 1]!;
+
+  const horizons: ReadonlyArray<readonly [number, number]> = [
     [6, 0.25],
     [12, 0.35],
     [24, 0.4],
   ];
-  for (const [h, w] of horizons) {
-    if (s.closes.length > h) {
-      weighted += w * ((last - s.closes[s.closes.length - 1 - h]!) / (v * Math.sqrt(h)));
-      weights += w;
-    }
+  let weightedDrift = 0;
+  let weightTotal = 0;
+  for (const [barsBack, weight] of horizons) {
+    if (closes.length <= barsBack) continue;
+    const drift = latest - closes[closes.length - 1 - barsBack]!;
+    weightedDrift += weight * (drift / (vol * Math.sqrt(barsBack)));
+    weightTotal += weight;
   }
-  if (weights === 0) return null;
-  const momentum = weighted / weights;
-  const trend = (s.emaFast - s.emaSlow) / (v * Math.sqrt(6));
-  return 0.75 * momentum + 0.25 * trend;
+  if (weightTotal === 0) return null;
+
+  const driftPart = weightedDrift / weightTotal;
+  const trendPart = (tape.emaQuick - tape.emaSlow) / (vol * Math.sqrt(6));
+  return 0.75 * driftPart + 0.25 * trendPart;
 }
 
-function targetWeight(symbol: string, sc: number, strong = false): number {
-  const s = series.get(symbol)!;
-  const base = MAJORS.has(symbol) ? 0.2 : symbol === 'RAY' ? 0.12 : 0.1;
-  const scoreScale = 0.75 + 0.35 * Math.min(Math.max(sc, 0), 1.5);
-  const volScale = Math.min(1.25, Math.max(0.65, 0.006 / vol(s)));
-  const cap = MAJORS.has(symbol) ? (strong ? 0.28 : 0.25) : 0.15;
-  return Math.min(cap, base * scoreScale * volScale);
+/**
+ * How much of equity a name deserves at a given score. Majors start from
+ * a 20% base, RAY from 12%, other alts from 10%; the base is scaled up
+ * with score strength and down for high volatility, then capped at 25%
+ * for majors (28% in a broad rally) and 15% for alts.
+ */
+function desiredWeight(symbol: string, scoreValue: number, rally: boolean): number {
+  const tape = tapes.get(symbol)!;
+  const isMajor = CFG.majors.has(symbol);
+  const base = isMajor ? 0.2 : symbol === 'RAY' ? 0.12 : 0.1;
+  const conviction = 0.75 + 0.35 * Math.min(Math.max(scoreValue, 0), 1.5);
+  const calmBonus = Math.min(1.25, Math.max(0.65, 0.006 / hourlyVol(tape)));
+  const ceiling = isMajor ? (rally ? 0.28 : 0.25) : 0.15;
+  return Math.min(ceiling, base * conviction * calmBonus);
 }
 
-function grossCap(breadth: number, strong = false): number {
-  if (strong) return 0.95;
+/**
+ * The breadth governor: how much gross exposure the tape has earned.
+ * A broad rally may deploy 95%; a tape where almost nothing scores
+ * positive keeps 82% in cash no matter how good one name looks.
+ */
+function exposureCap(breadth: number, rally: boolean): number {
+  if (rally) return 0.95;
   if (breadth >= 0.6) return 0.85;
   if (breadth >= 0.43) return 0.6;
   if (breadth >= 0.29) return 0.4;
   return 0.18;
 }
 
+// ------------------------------------------------------------------- the bot
+
 await runBars({
   onBatch(state: BarsState, batch) {
-    for (const fill of batch.fills) if (fill.status === 'filled') filledTrades++;
-    for (const bar of batch.bars) pushClose(bar.symbol, BigInt(bar.c));
+    for (const fill of batch.fills) {
+      if (fill.status === 'filled') filledCount++;
+    }
+    for (const bar of batch.bars) recordClose(bar.symbol, BigInt(bar.c));
     if (state.warmingUp) return [];
 
     const seq = batch.seq;
-    const equity = Number(state.equity);
-    if (equity > peakEquity) peakEquity = equity;
-    const drawdown = peakEquity > 0 ? 1 - equity / peakEquity : 0;
+    const equityNow = Number(state.equity);
+    if (equityNow > peakEquitySeen) peakEquitySeen = equityNow;
+    const drawdown = peakEquitySeen > 0 ? 1 - equityNow / peakEquitySeen : 0;
 
-    const orders: OrderInput[] = [];
     const { caps, fees } = state.hello;
     const minNotional = BigInt(fees.min_notional_quote_units);
-    const selling = new Set<string>();
+    const outgoing: OrderInput[] = [];
+    const alreadySelling = new Set<string>();
 
-    const sell = (symbol: string) => {
+    const queueSell = (symbol: string): void => {
       const held = state.positions.get(symbol);
-      if (held === undefined || selling.has(symbol)) return;
-      selling.add(symbol);
-      cooldownUntil.set(symbol, seq + COOLDOWN_BARS);
-      entrySeq.delete(symbol);
-      orders.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: SELL_SLIPPAGE_BPS });
+      if (held === undefined || alreadySelling.has(symbol)) return;
+      alreadySelling.add(symbol);
+      coolingUntil.set(symbol, seq + CFG.cooldown);
+      openedAt.delete(symbol);
+      outgoing.push({
+        side: 'sell',
+        symbol,
+        qty: held.qty,
+        max_slippage_bps: CFG.sellSlippageBps,
+      });
     };
 
-    // First tradable bar: small probes in the majors, nothing else.
-    if (!probed) {
-      probed = true;
-      for (const symbol of PROBE_SYMBOLS) {
+    // Opening probes, and nothing else, on the first tradable bar.
+    if (!probesPlaced) {
+      probesPlaced = true;
+      for (const symbol of CFG.probeNames) {
         if (state.close(symbol) === null) continue;
-        const notional = (state.equity * PROBE_BPS) / BPS;
-        if (notional >= minNotional) {
-          entrySeq.set(symbol, seq);
-          orders.push({ side: 'buy', symbol, notional_quote_units: notional, max_slippage_bps: BUY_SLIPPAGE_BPS });
-        }
+        const notional = (state.equity * CFG.probeBps) / BPS;
+        if (notional < minNotional) continue;
+        openedAt.set(symbol, seq);
+        outgoing.push({
+          side: 'buy',
+          symbol,
+          notional_quote_units: notional,
+          max_slippage_bps: CFG.buySlippageBps,
+        });
       }
-      return orders;
+      return outgoing;
     }
 
-    // Scores for the whole universe.
-    const scores = new Map<string, number>();
+    // Score the whole universe once; breadth and the mean drive sizing.
+    const scoreBySymbol = new Map<string, number>();
     for (const { symbol } of state.hello.symbols) {
-      const sc = score(symbol);
-      if (sc !== null) scores.set(symbol, sc);
+      const value = momentumScore(symbol);
+      if (value !== null) scoreBySymbol.set(symbol, value);
     }
-    const breadth = scores.size === 0 ? 0 : [...scores.values()].filter((x) => x > 0).length / scores.size;
-    const meanScore = scores.size === 0 ? 0 : [...scores.values()].reduce((a, b) => a + b, 0) / scores.size;
+    const allScores = [...scoreBySymbol.values()];
+    const breadth =
+      allScores.length === 0
+        ? 0
+        : allScores.filter((value) => value > 0).length / allScores.length;
+    const meanScore =
+      allScores.length === 0
+        ? 0
+        : allScores.reduce((total, value) => total + value, 0) / allScores.length;
 
-    // Hard stops and the drawdown brake run every bar; everything else waits
-    // for a 6-bar evaluation so noise cannot churn the book.
-    let brake = false;
-    if (drawdown > 0.12 && state.positions.size > 0) {
-      for (const symbol of [...state.positions.keys()]) sell(symbol);
-      haltUntil = seq + 18;
-      brake = true;
-    } else if (drawdown > 0.08 && state.positions.size > 1 && seq - lastBrakeSeq >= 12) {
-      const weakest = [...state.positions.keys()].sort((a, b) => (scores.get(a) ?? 0) - (scores.get(b) ?? 0))[0]!;
-      sell(weakest);
-      lastBrakeSeq = seq;
-      brake = true;
+    // Emergency exits run on every bar, decision cadence or not. Past a
+    // 12% drawdown the book flattens and entries halt for 18 bars; past
+    // 8% the weakest position is trimmed, at most once per 12 bars.
+    let brakeFired = false;
+    if (drawdown > CFG.brakeFlatDrawdown && state.positions.size > 0) {
+      for (const symbol of [...state.positions.keys()]) queueSell(symbol);
+      haltedUntil = seq + 18;
+      brakeFired = true;
+    } else if (
+      drawdown > CFG.brakeTrimDrawdown &&
+      state.positions.size > 1 &&
+      seq - lastTrimSeq >= 12
+    ) {
+      const weakestFirst = [...state.positions.keys()].sort(
+        (a, b) => (scoreBySymbol.get(a) ?? 0) - (scoreBySymbol.get(b) ?? 0),
+      );
+      queueSell(weakestFirst[0]!);
+      lastTrimSeq = seq;
+      brakeFired = true;
     }
     for (const [symbol, held] of state.positions) {
-      const value = Number(state.value(symbol, held.qty));
-      if (held.cost > 0n && value < HARD_STOP * Number(held.cost)) sell(symbol);
+      const worth = Number(state.value(symbol, held.qty));
+      if (held.cost > 0n && worth < CFG.hardStopRatio * Number(held.cost)) {
+        queueSell(symbol);
+      }
     }
-    if (brake || orders.length > 0) return orders.slice(0, caps.max_orders_per_bar);
-    if (seq % EVAL_EVERY !== 0 || seq < EVAL_EVERY) return [];
+    if (brakeFired || outgoing.length > 0) {
+      return outgoing.slice(0, caps.max_orders_per_bar);
+    }
+    if (seq % CFG.decisionEvery !== 0 || seq < CFG.decisionEvery) return [];
 
-    // Exits: hysteresis band, minimum hold, profit lock.
+    // Scheduled exits. The wide gap between the entry bars and these
+    // exit bars is the hysteresis that keeps fees from eating the edge:
+    // a position is left alone while its score sits between the bands.
     for (const [symbol, held] of state.positions) {
-      const sc = scores.get(symbol);
-      if (sc === undefined) continue;
-      const heldBars = seq - (entrySeq.get(symbol) ?? seq);
-      const value = Number(state.value(symbol, held.qty));
-      const profitLock = held.cost > 0n && value > PROFIT_LOCK * Number(held.cost) && sc < 0.1;
-      if (sc < PANIC_SCORE || profitLock || (sc < EXIT_SCORE && heldBars >= MIN_HOLD_BARS)) sell(symbol);
+      const scoreValue = scoreBySymbol.get(symbol);
+      if (scoreValue === undefined) continue;
+      const barsHeld = seq - (openedAt.get(symbol) ?? seq);
+      const worth = Number(state.value(symbol, held.qty));
+      const bankingProfit =
+        held.cost > 0n && worth > CFG.profitLockRatio * Number(held.cost) && scoreValue < 0.1;
+      const softExit = scoreValue < CFG.exitScore && barsHeld >= CFG.minHold;
+      if (scoreValue < CFG.panicScore || bankingProfit || softExit) queueSell(symbol);
     }
-    // A sell's proceeds never fund a same-reply buy; rotate next evaluation.
-    if (orders.length > 0) return orders.slice(0, caps.max_orders_per_bar);
-    if (seq > LAST_ENTRY_SEQ || seq < haltUntil) return [];
+    // Sale proceeds never fund a buy in the same reply; rotation waits
+    // for the next decision bar.
+    if (outgoing.length > 0) return outgoing.slice(0, caps.max_orders_per_bar);
+    if (seq > CFG.lastEntrySeq || seq < haltedUntil) return [];
 
-    // Current gross exposure as a fraction of equity.
-    let gross = 0;
-    for (const [symbol, held] of state.positions) gross += Number(state.value(symbol, held.qty)) / equity;
-    const strong = breadth >= STRONG_BREADTH && meanScore >= 0.25;
-    const cap = grossCap(breadth, strong);
-    let cash = state.cash;
-    // Strong breadth: deploy nearly everything (3% reserve) to keep up with
-    // a fully-invested benchmark; otherwise keep the 8% cash discipline.
-    const cashReserve = (state.equity * (strong ? 3n : 8n)) / 100n;
+    // Deployment budget for this decision bar.
+    let grossNow = 0;
+    for (const [symbol, held] of state.positions) {
+      grossNow += Number(state.value(symbol, held.qty)) / equityNow;
+    }
+    const rally = breadth >= CFG.rallyBreadth && meanScore >= CFG.rallyMean;
+    const cap = exposureCap(breadth, rally);
+    let cashLeft = state.cash;
+    const reserve = (state.equity * (rally ? 3n : 8n)) / 100n;
 
-    const buy = (symbol: string, weight: number): boolean => {
-      if (orders.length >= caps.max_orders_per_bar) return false;
-      let notional = BigInt(Math.floor(weight * equity));
-      const room = state.weightRoom(symbol);
-      if (notional > room) notional = room;
-      const spendable = cash > cashReserve ? cash - cashReserve : 0n;
+    const queueBuy = (symbol: string, weight: number): boolean => {
+      if (outgoing.length >= caps.max_orders_per_bar) return false;
+      let notional = BigInt(Math.floor(weight * equityNow));
+      const weightRoom = state.weightRoom(symbol);
+      if (notional > weightRoom) notional = weightRoom;
+      const spendable = cashLeft > reserve ? cashLeft - reserve : 0n;
       if (notional > spendable) notional = spendable;
       if (notional < minNotional) return false;
-      cash -= notional;
-      gross += Number(notional) / equity;
-      if (!state.positions.has(symbol)) entrySeq.set(symbol, seq);
-      orders.push({ side: 'buy', symbol, notional_quote_units: notional, max_slippage_bps: BUY_SLIPPAGE_BPS });
+      cashLeft -= notional;
+      grossNow += Number(notional) / equityNow;
+      if (!state.positions.has(symbol)) openedAt.set(symbol, seq);
+      outgoing.push({
+        side: 'buy',
+        symbol,
+        notional_quote_units: notional,
+        max_slippage_bps: CFG.buySlippageBps,
+      });
       return true;
     };
 
-    // Top up a confirmed probe/position toward target, at most every
-    // 18 bars; a partial top-up that fills the gross room is fine, a
-    // sliver under 4% of equity is not worth the fees.
+    // Grow what is working. A held name scoring above +0.40 while sitting
+    // under 70% of its desired weight earns a step toward target, capped
+    // at 6% of equity and spaced 18 bars apart. Outside rally mode the
+    // whole step must fit inside the exposure cap; in rally mode a
+    // partial step that fills the remaining room is acceptable, but a
+    // sliver under 4% of equity never justifies its fees.
     for (const [symbol, held] of state.positions) {
-      const sc = scores.get(symbol);
-      if (sc === undefined || sc < TOPUP_SCORE) continue;
-      if (seq - (lastTopupSeq.get(symbol) ?? -100) < 18) continue;
-      const current = Number(state.value(symbol, held.qty)) / equity;
-      const target = targetWeight(symbol, sc, strong);
-      if (current < 0.7 * target) {
-        const room = cap + 0.02 - gross;
-        // Partial top-ups only in strong breadth; otherwise the full
-        // top-up must fit inside the cap, as before.
-        const step = Math.min(target - current, TOPUP_STEP);
-        const size = strong ? Math.min(step, room) : step;
-        if (size >= 0.04 && size <= room && buy(symbol, size)) lastTopupSeq.set(symbol, seq);
+      const scoreValue = scoreBySymbol.get(symbol);
+      if (scoreValue === undefined || scoreValue < CFG.topupScore) continue;
+      if (seq - (toppedUpAt.get(symbol) ?? -100) < CFG.topupGap) continue;
+      const currentWeight = Number(state.value(symbol, held.qty)) / equityNow;
+      const target = desiredWeight(symbol, scoreValue, rally);
+      if (currentWeight >= 0.7 * target) continue;
+      const room = cap + 0.02 - grossNow;
+      const fullStep = Math.min(target - currentWeight, CFG.topupStep);
+      const step = rally ? Math.min(fullStep, room) : fullStep;
+      if (step >= CFG.topupFloor && step <= room && queueBuy(symbol, step)) {
+        toppedUpAt.set(symbol, seq);
       }
     }
 
-    // New entries, best score first, inside the breadth gross cap. Entry
-    // bars drop in strong breadth so a broad rally is joined early; the
-    // last entry may be partially sized (>= 7% of equity) to use the
-    // remaining gross room rather than sitting in cash.
-    const enterMajor = strong ? ENTER_MAJOR_STRONG : ENTER_MAJOR;
-    const enterAlt = strong ? ENTER_ALT_STRONG : ENTER_ALT;
-    const candidates = [...scores.entries()]
-      .filter(([symbol, sc]) => !state.positions.has(symbol) && seq >= (cooldownUntil.get(symbol) ?? -1))
-      .filter(([symbol, sc]) => sc > (MAJORS.has(symbol) ? enterMajor : enterAlt))
+    // Open new positions, strongest score first, while slots and the
+    // exposure cap allow. Entry bars drop in rally mode so a broad move
+    // is joined early rather than admired; there the final entry may be
+    // trimmed to the remaining room, elsewhere the full desired weight
+    // must fit. Anything under 7% of equity is skipped as fee fodder.
+    const majorBar = rally ? CFG.enterMajorRally : CFG.enterMajor;
+    const altBar = rally ? CFG.enterAltRally : CFG.enterAlt;
+    const freshCandidates = [...scoreBySymbol.entries()]
+      .filter(([symbol]) => !state.positions.has(symbol))
+      .filter(([symbol]) => seq >= (coolingUntil.get(symbol) ?? -1))
+      .filter(
+        ([symbol, scoreValue]) =>
+          scoreValue > (CFG.majors.has(symbol) ? majorBar : altBar),
+      )
       .sort((a, b) => b[1] - a[1]);
-    let slots = MAX_POSITIONS - state.positions.size;
-    for (const [symbol, sc] of candidates) {
-      if (slots <= 0) break;
-      const room = cap + 0.02 - gross;
-      const target = targetWeight(symbol, sc, strong);
-      // Partial final entry only in strong breadth; otherwise the full
-      // target weight must fit inside the cap, as before.
-      const weight = strong ? Math.min(target, room) : target;
+
+    let slotsLeft = CFG.maxOpen - state.positions.size;
+    for (const [symbol, scoreValue] of freshCandidates) {
+      if (slotsLeft <= 0) break;
+      const room = cap + 0.02 - grossNow;
+      const target = desiredWeight(symbol, scoreValue, rally);
+      const weight = rally ? Math.min(target, room) : target;
       if (weight < 0.07 || weight > room) continue;
-      if (buy(symbol, weight)) slots--;
+      if (queueBuy(symbol, weight)) slotsLeft--;
     }
 
-    // Guardrail probes: the window needs at least 8 trades. If filled trades
-    // plus open positions (flattened at the end) would fall short late in
-    // the window, add tiny 2% probes in the least-bad names not held.
-    const projected = filledTrades + state.positions.size + orders.length;
-    if (seq >= 42 && projected < 8) {
-      const need = 8 - projected;
-      const leastBad = [...scores.entries()]
-        .filter(([symbol]) => !state.positions.has(symbol) && !orders.some((o) => o.symbol === symbol))
+    // The window demands at least eight trades. Late in the window, if
+    // filled trades plus open positions (flattened at the end) plus the
+    // orders already queued would fall short, add 2% probes in the
+    // least-bad names not currently held.
+    const projectedTrades = filledCount + state.positions.size + outgoing.length;
+    if (seq >= 42 && projectedTrades < 8) {
+      const shortfall = 8 - projectedTrades;
+      const leastBad = [...scoreBySymbol.entries()]
+        .filter(([symbol]) => !state.positions.has(symbol))
+        .filter(([symbol]) => !outgoing.some((order) => order.symbol === symbol))
         .sort((a, b) => b[1] - a[1])
-        .slice(0, need);
-      for (const [symbol] of leastBad) buy(symbol, 0.02);
+        .slice(0, shortfall);
+      for (const [symbol] of leastBad) queueBuy(symbol, 0.02);
     }
 
-    return orders.slice(0, caps.max_orders_per_bar);
+    return outgoing.slice(0, caps.max_orders_per_bar);
   },
 });
